@@ -1,0 +1,14 @@
+# Optional Compose overlay enabling backward-compatible dual-key JWT rollover.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.rollover.yml up -d api
+
+services:
+  api:
+    secrets:
+      - jwt_previous_public_key
+    environment:
+      P072_JWT_PREVIOUS_PUBLIC_KEY_FILE: /run/secrets/jwt_previous_public_key
+      P072_JWT_PREVIOUS_KEY_ID: ${P072_JWT_PREVIOUS_KEY_ID:?P072_JWT_PREVIOUS_KEY_ID must be set during rollover}
+
+secrets:
+  jwt_previous_public_key:
+    file: ${P072_SECRETS_DIR:?}/jwt_previous_public.pem

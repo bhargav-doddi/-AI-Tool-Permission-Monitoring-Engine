@@ -1,0 +1,53 @@
+﻿# Python environments and caches
+.venv/
+**/.venv/
+__pycache__/
+.pytest_cache/
+.pytest-tmp/
+**/.pytest_phase2_tmp/
+**/.pytest_cache/
+
+# Node dependencies and build output
+node_modules/
+**/node_modules/
+dist/
+build/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Databases and backups - never publish
+*.db
+*.sqlite
+*.sqlite3
+*.bak
+*.backup
+*.dump
+*.sql
+**/backups/
+
+# Runtime logs
+*.log
+debug.log
+
+# Temporary evaluation directories
+/p072-eval-*/
+
+# Temporary artifacts
+/artifacts/
+# All pytest temporary directories and caches
+**/.pytest-tmp*/
+**/.pytest_phase*/
+**/.pytest_restructure*/
+**/.pytest_cache/
+# Public repository exclusions
+backend/data/cases/holdout.jsonl
+documentation/evidence/phase7/
+results/api-runs/

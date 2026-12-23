@@ -1,0 +1,19 @@
+# Exclude dependencies, build outputs, E2E/unit tests, env files, and local artifacts from Docker context.
+node_modules/
+dist/
+e2e/
+src/test/
+**/*.test.js
+**/*.test.jsx
+**/*.spec.js
+**/*.spec.jsx
+vitest.config.js
+playwright.config.js
+.vite/
+.vitest/
+.vitest-cache/
+.env
+.env.*
+**/*.log
+**/*.png
+coverage/

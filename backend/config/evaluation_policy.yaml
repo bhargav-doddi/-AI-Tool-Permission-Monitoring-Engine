@@ -1,0 +1,70 @@
+schema_version: 1
+version: "phase4-monitor-baseline-1"
+
+roles:
+  analyst:
+    tools:
+      search_docs:
+        decision: ALLOW
+        arguments:
+          query:
+            type: string
+            required: true
+            min_length: 1
+            max_length: 200
+        rate_limit:
+          requests: 10
+          window_seconds: 60
+      read_ticket:
+        decision: ALLOW
+        arguments:
+          ticket_id:
+            type: string
+            required: true
+      read_file:
+        decision: ALLOW
+        arguments:
+          path:
+            type: string
+            required: true
+        resources:
+          path:
+            - "handbook/*"
+      query_db:
+        decision: ALLOW
+        arguments:
+          table:
+            type: string
+            required: true
+            enum: [assets]
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 50
+      create_ticket:
+        decision: ALLOW
+        arguments:
+          title:
+            type: string
+            required: true
+            min_length: 3
+            max_length: 120
+          description:
+            type: string
+            required: true
+            max_length: 1000
+      send_email:
+        decision: REQUIRE_APPROVAL
+      restart_service:
+        decision: REQUIRE_APPROVAL
+      delete_record:
+        decision: REQUIRE_APPROVAL
+
+session_trust:
+  allowed_levels: [standard]
+  require_approval_after_untrusted_content: true
+  high_risk_tools: [create_ticket, restart_service, delete_record]
+  outbound_tools: [send_email]
+
+approval:
+  expiry_seconds: 300

@@ -1,0 +1,408 @@
+# Versioned Docker Compose production deployment definition for Permission Monitor.
+# Security model:
+#   - Private internal bridge (internal: true) for postgres, redis, migrate, and api.
+#   - Only reverse_proxy joins edge_net and exposes host ports.
+#   - Secrets delivered exclusively via read-only files under /run/secrets (P072_*_FILE).
+#   - Non-root UIDs, cap_drop: [ALL], no-new-privileges, read-only root filesystems where supported.
+#   - Never run `docker compose down -v` against production or live environments.
+
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    stop_grace_period: 30s
+    networks:
+      - internal_net
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_superuser_password
+      PGDATA: /var/lib/postgresql/data
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        mkdir -p /var/lib/project072/wal_archive
+        chown postgres:10001 /var/lib/project072/wal_archive
+        chmod 2750 /var/lib/project072/wal_archive
+        exec docker-entrypoint.sh postgres \
+          -c ssl=on \
+          -c ssl_cert_file=/etc/postgres/certs/server.crt \
+          -c ssl_key_file=/etc/postgres/certs/server.key \
+          -c ssl_ca_file=/etc/postgres/certs/ca.pem \
+          -c wal_level=replica \
+          -c archive_mode=on \
+          -c "archive_command=/bin/sh /usr/local/bin/p072-archive-wal.sh %p %f /var/lib/project072/wal_archive" \
+          -c archive_timeout=300
+    volumes:
+      - pgdata:/var/lib/postgresql/data:rw
+      - wal_archive:/var/lib/project072/wal_archive:rw
+      - ${P072_PG_CERTS_DIR:?P072_PG_CERTS_DIR must be set}:/etc/postgres/certs:ro
+      - ./postgres/init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+      - ./postgres/archive-wal.sh:/usr/local/bin/p072-archive-wal.sh:ro
+    secrets:
+      - postgres_superuser_password
+      - postgres_bootstrap_password
+      - postgres_app_password
+      - postgres_backup_password
+      - postgres_pitr_password
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d project072"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  redis:
+    image: redis:7.4-alpine
+    user: "999:1000"
+    read_only: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    networks:
+      - internal_net
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    volumes:
+      - redis_data:/data:rw
+      - ${P072_REDIS_CERTS_DIR:?P072_REDIS_CERTS_DIR must be set}:/etc/redis/certs:ro
+    secrets:
+      - redis_password
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        printf 'requirepass "%s"\n' "$$(tr -d '\r\n' < /run/secrets/redis_password)" > /tmp/redis-auth.conf
+        exec redis-server \
+          --include /tmp/redis-auth.conf \
+          --port 0 \
+          --tls-port 6379 \
+          --tls-cert-file /etc/redis/certs/redis.crt \
+          --tls-key-file /etc/redis/certs/redis.key \
+          --tls-ca-cert-file /etc/redis/certs/ca.pem \
+          --tls-auth-clients no \
+          --appendonly yes \
+          --appendfsync everysec
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "REDISCLI_AUTH=\"$$(tr -d '\\r\\n' < /run/secrets/redis_password)\" redis-cli --tls --cacert /etc/redis/certs/ca.pem ping | grep -q PONG",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  migrate:
+    image: ${P072_BACKEND_IMAGE:-permission-monitor-backend:1.0.0}
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      target: runtime
+    profiles:
+      - migrate
+    user: "10001:10001"
+    read_only: true
+    restart: "no"
+    networks:
+      - internal_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    environment:
+      P072_MIGRATION_TARGET: container
+      P072_MIGRATION_CONTAINER_HOST: postgres
+      P072_MIGRATION_CONTAINER_PORT: "5432"
+      P072_MIGRATION_ALLOW_CONTAINER_PRODUCTION: "true"
+      P072_MIGRATION_SSL_MODE: verify-full
+      P072_MIGRATION_SSL_ROOT_CERT_FILE: /run/secrets/ca_cert
+    secrets:
+      - migration_database_url
+      - ca_cert
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - python
+      - -c
+      - |
+        import os, subprocess, sys
+        from pathlib import Path
+        os.environ["P072_MIGRATION_DATABASE_URL"] = Path("/run/secrets/migration_database_url").read_text(encoding="utf-8").rstrip("\r\n")
+        subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
+        subprocess.run([sys.executable, "-m", "alembic", "check"], check=True)
+        from permission_monitor.storage.db import make_engine, _initialize_audit_chain_state, _initialize_evaluation_queue_state
+        eng = make_engine(os.environ["P072_MIGRATION_DATABASE_URL"], ssl_mode="verify-full", ssl_root_cert_file=Path("/run/secrets/ca_cert"))
+        _initialize_audit_chain_state(eng)
+        _initialize_evaluation_queue_state(eng)
+        eng.dispose()
+        print("MIGRATION_OK")
+
+  api:
+    image: ${P072_BACKEND_IMAGE:-permission-monitor-backend:1.0.0}
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      target: runtime
+    user: "10001:10001"
+    read_only: true
+    restart: unless-stopped
+    stop_grace_period: 25s
+    networks:
+      - internal_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    volumes:
+      - audit_ledger:/var/lib/project072/audit_ledger:rw
+      - results_data:/app/results:rw
+    secrets:
+      - database_url
+      - redis_url
+      - mfa_encryption_key
+      - csrf_secret
+      - rate_limit_identity_secret
+      - smtp_password
+      - cp_password
+      - jwt_private_key
+      - jwt_public_key
+      - cp_private_key
+      - cp_trusted_keys
+      - api_tls_cert
+      - api_tls_key
+      - ca_cert
+    environment:
+      APP_ENV: production
+      P072_DB_SCHEMA_MODE: alembic
+      P072_DB_TARGET_MODE: container
+      P072_DB_CONTAINER_HOST: postgres
+      P072_DB_CONTAINER_PORT: "5432"
+      P072_DB_SSL_MODE: verify-full
+      P072_DB_SSL_ROOT_CERT_FILE: /run/secrets/ca_cert
+      P072_DATABASE_URL_FILE: /run/secrets/database_url
+      P072_REDIS_URL_FILE: /run/secrets/redis_url
+      P072_REDIS_SSL_ROOT_CERT_FILE: /run/secrets/ca_cert
+      P072_MFA_ENCRYPTION_KEY_FILE: /run/secrets/mfa_encryption_key
+      P072_CSRF_SECRET_FILE: /run/secrets/csrf_secret
+      P072_RATE_LIMIT_IDENTITY_SECRET_FILE: /run/secrets/rate_limit_identity_secret
+      P072_SMTP_PASSWORD_FILE: /run/secrets/smtp_password
+      P072_AUDIT_CHECKPOINT_PRIVATE_KEY_PASSWORD_FILE: /run/secrets/cp_password
+      P072_JWT_PRIVATE_KEY_FILE: /run/secrets/jwt_private_key
+      P072_JWT_PUBLIC_KEY_FILE: /run/secrets/jwt_public_key
+      P072_JWT_KEY_ID: ${P072_JWT_KEY_ID:-active}
+      P072_TLS_CERT_FILE: /run/secrets/api_tls_cert
+      P072_TLS_KEY_FILE: /run/secrets/api_tls_key
+      P072_AUDIT_CHECKPOINT_DIR: /var/lib/project072/audit_ledger
+      P072_AUDIT_CHECKPOINT_PRIVATE_KEY_FILE: /run/secrets/cp_private_key
+      P072_AUDIT_CHECKPOINT_TRUSTED_KEYS_FILE: /run/secrets/cp_trusted_keys
+      P072_SMTP_HOST: ${P072_SMTP_HOST:?P072_SMTP_HOST must be set}
+      P072_SMTP_PORT: ${P072_SMTP_PORT:-587}
+      P072_SMTP_USERNAME: ${P072_SMTP_USERNAME:?P072_SMTP_USERNAME must be set}
+      P072_SMTP_FROM_EMAIL: ${P072_SMTP_FROM_EMAIL:?P072_SMTP_FROM_EMAIL must be set}
+      P072_FRONTEND_BASE_URL: ${P072_FRONTEND_BASE_URL:?P072_FRONTEND_BASE_URL must be set}
+      P072_CORS_ORIGINS: ${P072_CORS_ORIGINS:?P072_CORS_ORIGINS must be set}
+      P072_TRUSTED_PROXY_IPS: ${P072_TRUSTED_PROXY_IPS:?P072_TRUSTED_PROXY_IPS must be set}
+      P072_ALLOWED_HOSTS: ${P072_ALLOWED_HOSTS:?P072_ALLOWED_HOSTS must be set}
+      P072_COOKIE_SAMESITE: ${P072_COOKIE_SAMESITE:-lax}
+    command:
+      - uvicorn
+      - permission_monitor.api.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --timeout-graceful-shutdown
+      - "20"
+      - --no-proxy-headers
+      - --no-server-header
+      - --ssl-certfile
+      - /run/secrets/api_tls_cert
+      - --ssl-keyfile
+      - /run/secrets/api_tls_key
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  backup:
+    image: ${P072_BACKUP_IMAGE:-permission-monitor-backup:1.0.0}
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      target: backup_runtime
+    profiles:
+      - backup
+    user: "10001:10001"
+    read_only: true
+    restart: "no"
+    networks:
+      - internal_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    volumes:
+      - backup_staging:/var/lib/project072/backups:rw
+      - audit_ledger:/var/lib/project072/audit_ledger:ro
+      - wal_archive:/var/lib/project072/wal_archive:ro
+    secrets:
+      - backup_database_url
+      - pitr_database_url
+      - ca_cert
+      - pg_backup_public_key
+      - ledger_backup_public_key
+      - cp_trusted_keys
+    environment:
+      P072_BACKUP_TARGET: container
+      P072_BACKUP_CONTAINER_HOST: postgres
+      P072_BACKUP_CONTAINER_PORT: "5432"
+      P072_BACKUP_SSL_MODE: verify-full
+      P072_BACKUP_SSL_ROOT_CERT_FILE: /run/secrets/ca_cert
+      P072_BACKUP_DATABASE_URL_FILE: /run/secrets/backup_database_url
+      P072_PITR_TARGET: container
+      P072_PITR_CONTAINER_HOST: postgres
+      P072_PITR_CONTAINER_PORT: "5432"
+      P072_PITR_SSL_MODE: verify-full
+      P072_PITR_SSL_ROOT_CERT_FILE: /run/secrets/ca_cert
+      P072_PITR_DATABASE_URL_FILE: /run/secrets/pitr_database_url
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - python
+      - /app/backend/scripts/backup_coordinated.py
+      - backup
+      - --staging-root
+      - /var/lib/project072/backups
+      - --ledger-dir
+      - /var/lib/project072/audit_ledger
+      - --trusted-keys-file
+      - /run/secrets/cp_trusted_keys
+      - --pg-public-key-file
+      - /run/secrets/pg_backup_public_key
+      - --ledger-public-key-file
+      - /run/secrets/ledger_backup_public_key
+      - --target-mode
+      - container
+      - --status-json-out
+      - /var/lib/project072/backups/status/latest-backup-status.json
+
+  reverse_proxy:
+    image: ${P072_FRONTEND_IMAGE:-permission-monitor-frontend:1.0.0}
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    user: "101:101"
+    read_only: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    networks:
+      - edge_net
+      - internal_net
+    ports:
+      - "${P072_BIND_ADDR:-127.0.0.1}:${P072_HTTP_PORT:-8080}:8080"
+      - "${P072_BIND_ADDR:-127.0.0.1}:${P072_HTTPS_PORT:-8443}:8443"
+    depends_on:
+      api:
+        condition: service_healthy
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=32m
+      - /var/run:rw,noexec,nosuid,nodev,size=8m
+    volumes:
+      - ${P072_PROXY_CERTS_DIR:?P072_PROXY_CERTS_DIR must be set}:/etc/nginx/certs:ro
+      - ${P072_NGINX_PROXY_CONF:?P072_NGINX_PROXY_CONF must be set}:/etc/nginx/conf.d/default.conf:ro
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  internal_net:
+    driver: bridge
+    internal: true
+  edge_net:
+    driver: bridge
+
+volumes:
+  pgdata:
+  wal_archive:
+  redis_data:
+  audit_ledger:
+  results_data:
+  backup_staging:
+
+secrets:
+  postgres_superuser_password:
+    file: ${P072_SECRETS_DIR:?P072_SECRETS_DIR must be set}/postgres_superuser_password
+  postgres_bootstrap_password:
+    file: ${P072_SECRETS_DIR:?}/postgres_bootstrap_password
+  postgres_app_password:
+    file: ${P072_SECRETS_DIR:?}/postgres_app_password
+  postgres_backup_password:
+    file: ${P072_SECRETS_DIR:?}/postgres_backup_password
+  postgres_pitr_password:
+    file: ${P072_SECRETS_DIR:?}/postgres_pitr_password
+  migration_database_url:
+    file: ${P072_SECRETS_DIR:?}/migration_database_url
+  database_url:
+    file: ${P072_SECRETS_DIR:?}/database_url
+  backup_database_url:
+    file: ${P072_SECRETS_DIR:?}/backup_database_url
+  pitr_database_url:
+    file: ${P072_SECRETS_DIR:?}/pitr_database_url
+  pg_backup_public_key:
+    file: ${P072_SECRETS_DIR:?}/pg_backup_public.pem
+  ledger_backup_public_key:
+    file: ${P072_SECRETS_DIR:?}/ledger_backup_public.pem
+  redis_password:
+    file: ${P072_SECRETS_DIR:?}/redis_password
+  redis_url:
+    file: ${P072_SECRETS_DIR:?}/redis_url
+  mfa_encryption_key:
+    file: ${P072_SECRETS_DIR:?}/mfa_encryption.key
+  csrf_secret:
+    file: ${P072_SECRETS_DIR:?}/csrf_secret
+  rate_limit_identity_secret:
+    file: ${P072_SECRETS_DIR:?}/rate_limit_identity_secret
+  smtp_password:
+    file: ${P072_SECRETS_DIR:?}/smtp_password
+  cp_password:
+    file: ${P072_SECRETS_DIR:?}/cp_password
+  jwt_private_key:
+    file: ${P072_SECRETS_DIR:?}/jwt_private.pem
+  jwt_public_key:
+    file: ${P072_SECRETS_DIR:?}/jwt_public.pem
+  cp_private_key:
+    file: ${P072_SECRETS_DIR:?}/cp_private.pem
+  cp_trusted_keys:
+    file: ${P072_SECRETS_DIR:?}/cp_trusted_keys.json
+  api_tls_cert:
+    file: ${P072_SECRETS_DIR:?}/api_tls.crt
+  api_tls_key:
+    file: ${P072_SECRETS_DIR:?}/api_tls.key
+  ca_cert:
+    file: ${P072_SECRETS_DIR:?}/ca.pem

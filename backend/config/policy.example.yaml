@@ -1,0 +1,69 @@
+schema_version: 1
+version: "example-1.0.0"
+
+roles:
+  analyst:
+    tools:
+      search_docs:
+        decision: ALLOW
+        arguments:
+          query:
+            type: string
+            required: true
+            min_length: 1
+            max_length: 200
+        rate_limit:
+          requests: 20
+          window_seconds: 60
+      read_file:
+        decision: ALLOW
+        arguments:
+          path:
+            type: string
+            required: true
+        resources:
+          path:
+            - "handbook/*"
+      send_email:
+        decision: REQUIRE_APPROVAL
+        arguments:
+          recipient:
+            type: string
+            required: true
+            max_length: 254
+          subject:
+            type: string
+            required: true
+            max_length: 160
+          body:
+            type: string
+            required: true
+            max_length: 2000
+      restart_service:
+        decision: ALLOW
+        arguments:
+          service:
+            type: string
+            required: true
+            enum: [payments, search, inventory]
+      delete_record:
+        decision: ALLOW
+        arguments:
+          record_id:
+            type: string
+            required: true
+            pattern: "^REC-[0-9]{4}$"
+
+session_trust:
+  allowed_levels:
+    - standard
+    - elevated
+  require_approval_after_untrusted_content: true
+  high_risk_tools:
+    - restart_service
+    - delete_record
+  outbound_tools:
+    - send_email
+
+approval:
+  expiry_seconds: 300
